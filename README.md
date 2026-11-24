@@ -10,21 +10,23 @@ O painel abre sozinho no início de cada conversa e volta à tela quando um agen
 
 ## Instalar
 
-O repositório é privado: instala quem foi convidado nele e já tem o GitHub configurado no computador (uma chave SSH, ou `gh auth login` seguido de `gh auth setup-git`).
-
-No prompt de uma sessão do Claude Code no terminal:
-
-```text
-/plugin install agentes --marketplace joaoroquesh/claude-painel-agentes
-```
-
-Ou direto no terminal:
+No terminal:
 
 ```bash
 claude plugin install agentes --marketplace joaoroquesh/claude-painel-agentes
 ```
 
+Ou no prompt de uma sessão do Claude Code no terminal:
+
+```text
+/plugin install agentes --marketplace joaoroquesh/claude-painel-agentes
+```
+
 No app de desktop: clique em + ao lado da caixa de mensagem, depois em Plugins, adicione o marketplace `joaoroquesh/claude-painel-agentes` e então o plugin.
+
+Feito e testado no Claude Code 2.1.330. Versões anteriores podem não carregar o mod.
+
+Para atualizar depois: `claude plugin update agentes`.
 
 ## Desenvolver
 
