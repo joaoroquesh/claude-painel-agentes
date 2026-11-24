@@ -1,4 +1,13 @@
-import type { AgentCard, Launch, Loop, Snapshot, Spent, View } from '../types'
+import type {
+  AgentCard,
+  Council,
+  Finished,
+  Launch,
+  Loop,
+  Seat,
+  Snapshot,
+  Spent,
+} from '../types'
 
 export const MAIN = 'main'
 export const NOTHING_SPENT: Spent = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -26,6 +35,13 @@ export const plusUsage = (spent: Spent, usage: Usage): Spent => ({
   cacheWrite: spent.cacheWrite + usage.cache_creation_input_tokens,
 })
 
+const plusSpent = (a: Spent, b: Spent): Spent => ({
+  input: a.input + b.input,
+  output: a.output + b.output,
+  cacheRead: a.cacheRead + b.cacheRead,
+  cacheWrite: a.cacheWrite + b.cacheWrite,
+})
+
 export const spentTotal = (spent: Spent) =>
   spent.input + spent.output + spent.cacheRead + spent.cacheWrite
 
@@ -43,6 +59,7 @@ const STATUS_WORDS: Record<string, string> = {
   completed: 'Concluído',
   failed: 'Falhou',
   killed: 'Interrompido',
+  gone: 'Saiu da lista',
 }
 // A ordem decide qual argumento da ferramenta descreve melhor a ação.
 const DETAIL_KEYS = [
@@ -59,11 +76,24 @@ const DETAIL_LENGTH = 90
 
 type Loops = Readonly<Record<string, Loop>>
 type Launches = Readonly<Record<string, Launch>>
+type Runs = Readonly<Record<string, Council>>
 
-/** Uma linha do painel: a conversa principal, um agente ou um laço sem cadastro. */
+// Um conselho que terminou continua na lista por este tempo: o roteiro dele
+// ainda pode lançar mais agentes, e dá para ver o conjunto completo.
+const COUNCIL_LINGER_MS = 5 * 60_000
+
+/**
+ * Uma linha do painel: a conversa principal, um agente, um laço sem cadastro
+ * ou o cabeçalho de um conselho.
+ */
 export type Row = {
   id: string
   parentId?: string
+  // De um agente de workflow: o conselho dele. De um cabeçalho: a contagem.
+  seat?: Seat
+  council?: { done: number; total: number }
+  startedAt?: number
+  endedAt?: number
   depth: number
   title: string
   type: string
@@ -94,6 +124,11 @@ export const levelOf = (share: number) => {
 
   return share >= 0.6 ? 'warning' : 'success'
 }
+
+export const hasFailed = (status: string) => status === 'failed' || status === 'killed'
+
+/** Verdadeiro para um agente: nem a conversa principal, nem um cabeçalho de conselho. */
+export const isAgent = (row: Row) => row.id !== MAIN && row.council === undefined
 
 export const clip = (text: string, limit: number) =>
   text.length > limit ? `${text.slice(0, limit - 1)}…` : text
@@ -129,6 +164,45 @@ export const clockText = (ms: number) => {
   return minutes > 0
     ? `${minutes}min ${two(seconds % 60)}s`
     : `${seconds}s`
+}
+
+export const agoText = (ms: number) => {
+  const minutes = Math.floor(ms / 60_000)
+  if (minutes < 1) return 'agora há pouco'
+  if (minutes < 60) return `há ${minutes} min`
+
+  const hours = Math.floor(minutes / 60)
+
+  return hours < 24 ? `há ${hours} h` : `há ${Math.floor(hours / 24)} d`
+}
+
+const SCRIPT_HEAD = 4000
+const SUMMARY_LENGTH = 160
+// O valor entre aspas de um campo do roteiro. O campo precisa ser a palavra
+// inteira (`name`, não `agentName`) e uma aspa escapada não encerra o texto.
+const quoted = (script: string, field: string) =>
+  (
+    new RegExp(`(?<![\\w$])${field}:\\s*(['"\`])((?:\\\\.|(?!\\1).)+)\\1`).exec(script)?.[2] ?? ''
+  ).replace(/\\(.)/g, '$1')
+
+/**
+ * O nome e a descrição de um workflow, tirados do pedido que a conversa fez à
+ * ferramenta Workflow: do cabeçalho do roteiro, do nome salvo ou do arquivo.
+ */
+export const councilOf = (input: unknown, at: number): Council => {
+  const args = (typeof input === 'object' && input !== null ? input : {}) as Readonly<
+    Record<string, unknown>
+  >
+  const script = typeof args.script === 'string' ? args.script.slice(0, SCRIPT_HEAD) : ''
+  const file = typeof args.scriptPath === 'string' ? args.scriptPath : ''
+  const named = typeof args.name === 'string' ? args.name : ''
+  const fromFile = (file.split('/').at(-1) ?? '').replace(/(-wf_[\w-]+)?\.\w+$/, '')
+
+  return {
+    name: clip(quoted(script, 'name') || named || fromFile, DETAIL_LENGTH),
+    summary: clip(quoted(script, 'description'), SUMMARY_LENGTH),
+    at,
+  }
 }
 
 /** O argumento que melhor diz o que uma chamada de ferramenta faz, em uma linha. */
@@ -225,6 +299,8 @@ const agentRow = (
     tokens: card.tokens,
     window: card.window,
     samples: card.samples,
+    startedAt: card.startedAt,
+    endedAt: card.endedAt,
     elapsedMs: elapsedOf(card, snap.at),
     doing: doingOf(card.status, loop),
     summary: card.summary === card.title ? '' : card.summary,
@@ -236,6 +312,8 @@ const agentRow = (
   }
 }
 
+export const councilId = (runId: string) => `conselho:${runId}`
+
 // Um laço que os eventos mostram e a lista de agentes não: um agente de
 // workflow ou uma tarefa interna do app. Só há o que os eventos contam dele.
 const strayRow = (
@@ -245,7 +323,9 @@ const strayRow = (
   launch: Launch | undefined,
 ): Row => ({
   id,
-  depth: 0,
+  parentId: launch?.seat === undefined ? undefined : councilId(launch.seat.runId),
+  seat: launch?.seat,
+  depth: launch?.seat === undefined ? 0 : 1,
   title: launch?.title || 'Agente sem cadastro',
   type: launch?.type || 'workflow ou tarefa interna',
   status: 'running',
@@ -253,6 +333,7 @@ const strayRow = (
   effort: loop.effort,
   isEffortInherited: false,
   samples: [],
+  startedAt: loop.since,
   elapsedMs: Math.max(0, at - loop.since),
   doing: doingOf('running', loop),
   summary: '',
@@ -260,6 +341,98 @@ const strayRow = (
   loop,
   spent: spentOf(undefined, loop),
 })
+
+// Um agente que já terminou, a partir do que o histórico guardou dele.
+const finishedRow = (record: Finished): Row => ({
+  id: record.id,
+  parentId: record.seat === undefined ? record.parentId : councilId(record.seat.runId),
+  seat: record.seat,
+  depth: record.seat === undefined ? 0 : 1,
+  title: record.title,
+  type: record.type,
+  status: record.status,
+  model: record.model,
+  effort: record.effort,
+  isEffortInherited: false,
+  tokens: record.tokens,
+  window: record.window,
+  samples: [],
+  startedAt: record.startedAt,
+  endedAt: record.endedAt,
+  elapsedMs: record.durationMs,
+  doing: statusWord(record.status),
+  summary: record.answer ?? '',
+  prompt: record.prompt,
+  loop: IDLE,
+  usd: record.usd,
+  spent: record.spent,
+})
+
+const councilStatus = (members: Row[]) => {
+  if (members.some(member => isActive(member.status))) return 'running'
+
+  return members.every(member => hasFailed(member.status)) ? 'failed' : 'completed'
+}
+
+// O cabeçalho de um conselho resume os agentes dele: quantos terminaram, o
+// tempo do primeiro lançamento ao último fim e o gasto somado.
+const councilRow = (
+  runId: string,
+  members: Row[],
+  council: Council | undefined,
+  at: number,
+  isOpen: boolean,
+): Row => {
+  // Aberto: o histórico mostra só quem já terminou de um conselho que segue.
+  const status = isOpen ? 'running' : councilStatus(members)
+  const starts = members.flatMap(member => (member.startedAt ? [member.startedAt] : []))
+  const ends = members.flatMap(member => (member.endedAt ? [member.endedAt] : []))
+  const until = status === 'running' ? at : Math.max(...ends)
+  const done = members.filter(member => !isActive(member.status)).length
+  const failed = members.filter(member => hasFailed(member.status)).length
+  const spents = members.flatMap(member => (member.spent ? [member.spent] : []))
+
+  return {
+    id: councilId(runId),
+    council: { done, total: members.length },
+    depth: 0,
+    title: council?.name ? `Conselho · ${council.name}` : 'Conselho de agentes',
+    type: 'conselho',
+    status,
+    isEffortInherited: false,
+    samples: [],
+    startedAt: starts.length > 0 ? Math.min(...starts) : undefined,
+    endedAt: status === 'running' || ends.length === 0 ? undefined : until,
+    elapsedMs:
+      starts.length > 0 && Number.isFinite(until)
+        ? Math.max(0, until - Math.min(...starts))
+        : undefined,
+    // "Terminaram" e não "concluídos": quem falhou também terminou.
+    doing: `${isOpen ? `${done} já terminaram` : `${done} de ${members.length} terminaram`}${failed > 0 ? `, ${failed} com falha` : ''}`,
+    summary: council?.summary ?? '',
+    loop: IDLE,
+    spent: spents.length > 0 ? spents.reduce(plusSpent) : undefined,
+  }
+}
+
+const bySeat = (a: Row, b: Row) => (a.seat?.index ?? 0) - (b.seat?.index ?? 0)
+
+// Os agentes de cada execução de workflow ficam juntos, sob um cabeçalho, na
+// ordem em que o roteiro os lançou.
+const runsIn = (rows: readonly { seat?: Seat }[]) =>
+  new Set(rows.flatMap(row => (row.seat ? [row.seat.runId] : [])))
+
+const councilsOf = (
+  members: Row[],
+  runs: Runs,
+  at: number,
+  open: ReadonlySet<string> = new Set(),
+): Row[] =>
+  [...runsIn(members)].flatMap(runId => {
+    const seated = members.filter(row => row.seat?.runId === runId).sort(bySeat)
+
+    return [councilRow(runId, seated, runs[runId], at, open.has(runId)), ...seated]
+  })
 
 const activeFirst = (a: AgentCard, b: AgentCard) =>
   Number(isActive(b.status)) - Number(isActive(a.status)) ||
@@ -299,25 +472,81 @@ const regrouped = (rows: Row[]): Row[] => {
   })
 }
 
-export const rowsOf = (
-  snap: Snapshot,
-  loops: Loops,
-  launches: Launches,
-  filter: View['filter'],
-): Row[] => {
-  const known = new Set(snap.agents.map(agent => agent.id))
-  const strays = Object.entries(loops).filter(
-    ([id, loop]) => id !== MAIN && loop.isBusy && !known.has(id),
+/** O que o painel sabe da sessão, lido do estado de uma vez. */
+export type Session = {
+  snap: Snapshot
+  loops: Loops
+  launches: Launches
+  history: readonly Finished[]
+  runs: Runs
+}
+
+// Um conselho fica na lista inteiro: enquanto alguém dele trabalha e, depois,
+// pelo prazo contado do último que terminou.
+const lingering = (history: readonly Finished[], live: ReadonlySet<string>, at: number) => {
+  const lastEnd = new Map<string, number>()
+  for (const { seat, endedAt } of history) {
+    if (seat !== undefined) lastEnd.set(seat.runId, Math.max(lastEnd.get(seat.runId) ?? 0, endedAt))
+  }
+
+  return new Set(
+    [...lastEnd].flatMap(([runId, ended]) =>
+      live.has(runId) || at - ended < COUNCIL_LINGER_MS ? [runId] : [],
+    ),
   )
+}
+
+export const rowsOf = (session: Session, filter: 'ativos' | 'todos'): Row[] => {
+  const { snap, loops, launches, history, runs } = session
+  const known = new Set(snap.agents.map(agent => agent.id))
+  const strays = Object.entries(loops)
+    .filter(([id, loop]) => id !== MAIN && loop.isBusy && !known.has(id))
+    .map(([id, loop]) => strayRow(id, loop, snap.at, launches[id]))
+  const busy = new Set(strays.map(row => row.id))
+  const shown = lingering(history, runsIn(strays), snap.at)
+  // Quem já terminou de um conselho segue ao lado dos que ainda trabalham.
+  const seated = [
+    ...strays.filter(row => row.seat !== undefined),
+    ...history
+      .filter(record => !busy.has(record.id) && shown.has(record.seat?.runId ?? ''))
+      .map(finishedRow),
+  ]
   const rows = [
     mainRow(snap, loops[MAIN] ?? IDLE, launches),
+    ...councilsOf(seated, runs, snap.at),
     ...inTree(snap.agents).map(([card, depth]) =>
       agentRow(card, depth, snap, loops, launches),
     ),
-    ...strays.map(([id, loop]) => strayRow(id, loop, snap.at, launches[id])),
+    ...strays.filter(row => row.seat === undefined),
   ]
 
   return filter === 'todos'
     ? rows
     : regrouped(rows.filter(row => row.id === MAIN || isActive(row.status)))
+}
+
+/**
+ * O histórico, do mais recente ao mais antigo. Os agentes de um conselho
+ * ficam juntos sob o cabeçalho dele, no lugar do que terminou por último.
+ * `everyone` é a lista do momento: quem trabalha nela não é história ainda.
+ */
+export const historyRowsOf = (session: Session, everyone: readonly Row[]): Row[] => {
+  const working = everyone.filter(row => isActive(row.status) && row.council === undefined)
+  const live = new Set(working.map(row => row.id))
+  const open = runsIn(working)
+  const past = session.history.filter(record => !live.has(record.id))
+  const placed = new Set<string>()
+
+  return past.flatMap(record => {
+    if (record.seat === undefined) return [{ ...finishedRow(record), depth: 0 }]
+    if (placed.has(record.seat.runId)) return []
+    placed.add(record.seat.runId)
+
+    return councilsOf(
+      past.filter(other => other.seat?.runId === record.seat?.runId).map(finishedRow),
+      session.runs,
+      session.snap.at,
+      open,
+    )
+  })
 }

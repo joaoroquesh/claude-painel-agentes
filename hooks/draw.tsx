@@ -4,9 +4,11 @@ import type { Trail, TrailEntry, View } from '../types'
 import { ACCENT, LEVEL_HEX, QUIET, railsOf, storyOf } from './map'
 import {
   MAIN,
+  agoText,
   clip,
   clockText,
   isActive,
+  isAgent,
   levelOf,
   modelName,
   spentTotal,
@@ -24,6 +26,10 @@ export type Scene = {
   // As linhas que o filtro deixa passar e, em `everyone`, a sessão inteira.
   rows: Row[]
   everyone: Row[]
+  // Quantos agentes já terminaram nesta conversa, para a aba do histórico.
+  finishedCount: number
+  // A hora desta leitura: o "há quanto tempo" do histórico parte dela.
+  now: number
   view: View
   columns: number
   // Avança uma vez por segundo: é o quadro do indicador onde não há Svg.
@@ -237,17 +243,50 @@ const compactPart = (scene: Scene, row: Row): RenderElement | false => {
   )
 }
 
+// O cabeçalho de um conselho: os agentes logo abaixo, um nível para dentro,
+// trabalham juntos no mesmo roteiro.
+const councilCard = (scene: Scene, row: Row): RenderElement => {
+  const { Box, Text } = scene.ui
+
+  return (
+    <Box flexDirection="column" marginLeft={row.depth * INDENT} paddingX={1}>
+      <Box flexDirection="row" justifyContent="space-between" gap={1}>
+        <Box flexDirection="row" gap={1} flexShrink={1} alignItems="center">
+          <Text color={row.status === 'running' ? 'claude' : 'inactive'}>◆</Text>
+          <Text weight="semibold" wrap="truncate-end">
+            {row.title}
+          </Text>
+        </Box>
+        {elapsed(scene, row)}
+      </Box>
+      <Text dimColor size="caption" wrap="truncate-end">
+        {[row.doing, spentText(row)].filter(Boolean).join(' · ')}
+      </Text>
+      {row.summary !== '' && (
+        <Text dimColor size="caption" maxLines={2}>
+          {row.summary}
+        </Text>
+      )}
+    </Box>
+  )
+}
+
 // Sem moldura: o título, o que está fazendo, o contexto e uma linha de fatos.
 // Quem terminou fica em duas linhas.
 const card = (scene: Scene, row: Row): RenderElement => {
+  if (row.council !== undefined) return councilCard(scene, row)
+
   const { Box, Text, Button } = scene.ui
   const isLive = row.id === MAIN || isActive(row.status)
+  const isPast = scene.view.filter === 'historico' && row.endedAt !== undefined
   const footnote = isLive
     ? [factsOf(row), spentText(row)]
     : [
         statusWord(row.status),
+        isPast ? agoText(scene.now - (row.endedAt ?? scene.now)) : '',
         factsOf(row),
-        spentText(row) || `${tokensText(row.tokens ?? 0)} tokens de contexto`,
+        spentText(row) ||
+          (row.tokens === undefined ? '' : `${tokensText(row.tokens)} tokens de contexto`),
       ]
 
   return (
@@ -274,6 +313,8 @@ const card = (scene: Scene, row: Row): RenderElement => {
 const nowPart = (scene: Scene, row: Row): RenderElement => {
   const { Box, Text } = scene.ui
   const { running } = row.loop
+  // De quem terminou, o que interessa é o que ele respondeu.
+  const isOver = row.id !== MAIN && !isActive(row.status) && row.status !== 'idle'
   const lines =
     isActive(row.status) && running.length > 0
       ? running.map(run => toolLine(run.tool, run.detail))
@@ -281,12 +322,12 @@ const nowPart = (scene: Scene, row: Row): RenderElement => {
 
   return (
     <Box flexDirection="column">
-      {heading(scene, 'Agora')}
+      {heading(scene, isOver ? 'Resultado' : 'Agora')}
       {lines.map(line => (
         <Text wrap="truncate-end">{line}</Text>
       ))}
       {row.summary !== '' && (
-        <Text dimColor maxLines={4}>
+        <Text dimColor maxLines={isOver ? 12 : 4}>
           {row.summary}
         </Text>
       )}
@@ -327,7 +368,9 @@ const promptPart = (scene: Scene, row: Row): RenderElement => {
         <Text dimColor>
           {isMain
             ? 'Aparece aqui a partir do seu próximo pedido.'
-            : 'O prompt deste agente ainda não está disponível.'}
+            : isActive(row.status)
+              ? 'O prompt deste agente ainda não está disponível.'
+              : 'O prompt deste agente não ficou guardado.'}
         </Text>
       </Box>
     )
@@ -386,7 +429,9 @@ const trailLines = (scene: Scene, focus: Focus): RenderElement | RenderElement[]
     return (
       <Box flexDirection="column">
         <Text dimColor>
-          O app não guarda a conversa deste agente. Estas são as últimas ações que o painel viu.
+          {row.loop.recent.length > 0
+            ? 'O app não guarda a conversa deste agente. Estas são as últimas ações que o painel viu.'
+            : 'O app não guarda a conversa deste agente.'}
         </Text>
         {row.loop.recent.map(run => (
           <Text wrap="truncate-end">{toolLine(run.tool, run.detail)}</Text>
@@ -439,7 +484,8 @@ const focusView = (scene: Scene, focus: Focus): RenderElement => {
   )
 }
 
-const runningIn = (rows: Row[]) => rows.filter(row => row.status === 'running').length
+const runningIn = (rows: Row[]) =>
+  rows.filter(row => row.council === undefined && row.status === 'running').length
 
 const glance = (scene: Scene): RenderElement => {
   const { Box, Text } = scene.ui
@@ -465,7 +511,7 @@ const toolbar = (scene: Scene): RenderElement => {
     <Box flexDirection="row" justifyContent="space-between" alignItems="center">
       <Box flexDirection="row" gap={1}>
         <Text weight="semibold">{`${runningIn(scene.everyone)} em execução`}</Text>
-        <Text dimColor>{`de ${scene.everyone.length}`}</Text>
+        <Text dimColor>{`de ${scene.everyone.filter(isAgent).length + 1}`}</Text>
       </Box>
       <Box flexDirection="row" gap={1}>
         <Button
@@ -479,6 +525,12 @@ const toolbar = (scene: Scene): RenderElement => {
           label="Todos"
           variant={variantOf('todos')}
           onPress={() => scene.onFilter('todos')}
+        />
+        <Button
+          key="filtro-historico"
+          label={`Histórico (${scene.finishedCount})`}
+          variant={variantOf('historico')}
+          onPress={() => scene.onFilter('historico')}
         />
       </Box>
     </Box>
@@ -512,13 +564,17 @@ const overview = (scene: Scene): RenderElement => {
                 isInteractive={slice.isAnimated}
               />
               <Box flexDirection="column" flexShrink={1}>
-                <Button
-                  key={`mapa-${slice.row.id}`}
-                  plain
-                  onPress={() => scene.onOpen(slice.row.id)}
-                >
-                  {clip(slice.row.title, titleLimit)}
-                </Button>
+                {slice.row.council === undefined ? (
+                  <Button
+                    key={`mapa-${slice.row.id}`}
+                    plain
+                    onPress={() => scene.onOpen(slice.row.id)}
+                  >
+                    {clip(slice.row.title, titleLimit)}
+                  </Button>
+                ) : (
+                  <Text weight="semibold">{clip(slice.row.title, titleLimit)}</Text>
+                )}
                 <Text dimColor size="caption" wrap="truncate-end">
                   {slice.note}
                 </Text>
@@ -534,10 +590,28 @@ const overview = (scene: Scene): RenderElement => {
   )
 }
 
+// Quem já terminou nesta conversa, do mais recente ao mais antigo.
+const pastView = (scene: Scene): RenderElement => {
+  const { Box, Text } = scene.ui
+
+  return (
+    <Box flexDirection="column" gap={1}>
+      {toolbar(scene)}
+      <Text dimColor>
+        {scene.finishedCount === 0
+          ? 'Nenhum agente terminou ainda nesta conversa.'
+          : 'Os agentes que já terminaram nesta conversa, do mais recente ao mais antigo.'}
+      </Text>
+      {scene.rows.map(row => card(scene, row))}
+    </Box>
+  )
+}
+
 export const drawPane = (scene: Scene): RenderElement => {
   const { Box } = scene.ui
   if (scene.isWidget) return glance(scene)
   if (scene.focus !== undefined) return focusView(scene, scene.focus)
+  if (scene.view.filter === 'historico') return pastView(scene)
 
   return (
     <Box flexDirection="column" gap={1}>

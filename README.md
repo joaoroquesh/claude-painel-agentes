@@ -2,6 +2,10 @@
 
 Mod do Claude Code que abre um painel lateral com os agentes da conversa: quem lançou quem, o que cada um está fazendo, modelo, esforço, contexto usado, tokens gastos e tempo. Clicar num agente mostra o prompt que ele recebeu e o andamento passo a passo.
 
+- **Conselhos:** os agentes que um mesmo workflow lança (modo ultracode) aparecem juntos, sob um cabeçalho com o nome do roteiro e a contagem de quantos terminaram.
+- **Histórico:** a aba Histórico guarda quem já terminou, com duração, tokens gastos, prompt e resposta final, e volta quando a conversa é retomada.
+- **Compactar:** a conversa principal tem um botão para compactar o contexto, com confirmação.
+
 O painel abre sozinho no início de cada conversa e volta à tela quando um agente é lançado. O comando `/agentes` o reabre.
 
 ## Instalar

@@ -36,10 +36,20 @@ const agent = (over: Partial<AgentInfo> = {}): AgentInfo => ({
   ...over,
 })
 
-type World = { agents?: AgentInfo[]; messages?: SessionMessage[] }
+type World = {
+  agents?: AgentInfo[]
+  messages?: SessionMessage[]
+  // O que o armazenamento entre sessões já guarda, por chave.
+  stored?: Record<string, unknown>
+  // O id da sessão, que um /clear troca no meio do processo.
+  sessionId?: () => string
+}
 
 // Nada fica abaixo do mod num teste: estes ganchos respondem pelo app.
-const world = (on: On, { agents = [], messages = [] }: World = {}) => {
+const world = (
+  on: On,
+  { agents = [], messages = [], stored = {}, sessionId = () => 'sessao-1' }: World = {},
+) => {
   const clock = mock.clock(on, { now: START })
   on('command.register', () => ({ value: { command: 'agentes' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -55,6 +65,20 @@ const world = (on: On, { agents = [], messages = [] }: World = {}) => {
     },
   }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', (_, e) => ({ text: e.answer }))
+  on('session.id', () => ({ value: sessionId() }))
+  on('store.get', (_, e) => ({ value: stored[e.key] }))
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+
+    return { value: undefined }
+  })
+  on('store.keys', () => ({ value: Object.keys(stored) }))
+  on('store.delete', (_, e) => {
+    delete stored[e.key]
+
+    return { value: undefined }
+  })
 
   return clock
 }
@@ -377,6 +401,270 @@ test('com a conversa principal em um turno, o botão de compactar some', async (
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ key: 'compactar' })).toBeUndefined()
+  await ui.unmount()
+})
+
+const WORKFLOW_SCRIPT = `export const meta = {
+  name: 'revisar-mudancas',
+  description: 'Revisa as mudanças por dimensão e confere cada achado',
+  phases: [{ title: 'Revisar' }],
+}`
+
+const seat = (index: number, description: string) => ({
+  prompt: `Tarefa ${index} do roteiro.`,
+  description,
+  subagentType: 'workflow',
+  tool_use_id: 'workflow-1',
+  provider: { plugin: 'engine', tier: 'builtin' } as const,
+  parentModel: 'claude-fable-5-2',
+  background: true,
+  fork: false,
+  workflow: { runId: 'wf_1', agentIndex: index },
+})
+
+const endOf = (agentId: string, answer: string) => ({
+  turnId: `turno-${agentId}`,
+  agentId,
+  answer,
+  durationMs: 42_000,
+  isAborted: false,
+  reason: 'answer' as const,
+})
+
+test('os agentes de um workflow aparecem juntos, como um conselho', async ($, on) => {
+  const clock = world(on)
+  on('turn.step', stepOf([{ name: 'Workflow', input: { script: WORKFLOW_SCRIPT } }]))
+  let spawned = 0
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: `w${(spawned += 1)}` }))
+  await $.session.start(SESSION)
+  await $.turn.start({ text: 'ultracode', turnId: 't1' })
+  const asked = $.turn.step({
+    turnId: 't1',
+    index: 0,
+    model: 'claude-fable-5-2',
+    effort: 'high',
+    messageCount: 1,
+  })
+  for await (const chunk of asked) void chunk
+
+  await $.agent.spawn(seat(1, 'revisar:erros'))
+  await $.agent.spawn(seat(2, 'revisar:desempenho'))
+  await $.turn.start({ text: 'Tarefa 1', turnId: 'turno-w1', agentId: 'w1' })
+  await $.turn.start({ text: 'Tarefa 2', turnId: 'turno-w2', agentId: 'w2' })
+  await clock.advance(1000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // Principal, o cabeçalho do conselho e os dois agentes dele, um nível para dentro.
+  expect((await slicesOf(ui)).map(slice => slice.props.width)).toEqual([40, 64, 88, 88])
+  expect(
+    await ui.findAll({ type: 'Text', text: /^Conselho · revisar-mudancas$/ }),
+  ).toHaveLength(2)
+  expect(await ui.find({ type: 'Text', text: /^0 de 2 terminaram$/ })).toBeDefined()
+  expect(
+    await ui.find({ type: 'Text', text: /2 trabalhando agora\. 1 conselho em andamento\.$/ }),
+  ).toBeDefined()
+  await ui.unmount()
+
+  await $.turn.complete(endOf('w1', 'Nenhum erro encontrado.'))
+  await clock.advance(1000)
+
+  // Quem terminou continua no conselho enquanto o outro trabalha.
+  const later = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await later.find({ type: 'Text', text: /^1 de 2 terminaram$/ })).toBeDefined()
+  expect(await later.find({ key: 'mapa-w1' })).toBeDefined()
+
+  await later.press({ key: 'filtro-historico' })
+  expect(await later.find({ key: 'filtro-historico' })).toMatchObject({
+    props: { label: 'Histórico (1)' },
+  })
+  await later.press({ key: 'abrir-w1' })
+  expect(await later.find({ type: 'Text', text: /^Resultado$/ })).toBeDefined()
+  expect(await later.find({ type: 'Text', text: /^Nenhum erro encontrado\.$/ })).toBeDefined()
+  expect(await later.find({ type: 'Text', text: /^Tarefa 1 do roteiro\.$/ })).toBeDefined()
+  await later.unmount()
+})
+
+test('quem termina e sai da lista do app continua no histórico', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  const agents = [agent()]
+  const clock = world(on, { agents, stored })
+  on('agent.spawn', () => ({ model: 'claude-opus-5-5', agentId: 'a1' }))
+  await $.session.start(SESSION)
+  await $.agent.spawn({
+    prompt: 'Mapeie as rotas da API.',
+    description: 'Mapear rotas',
+    subagentType: 'Explore',
+    tool_use_id: 'spawn-1',
+    provider: { plugin: 'engine', tier: 'builtin' },
+    parentModel: 'claude-fable-5-2',
+    background: true,
+    fork: false,
+  })
+  await clock.advance(1000)
+
+  agents[0] = agent({ status: 'completed', taskStatus: 'completed' })
+  await clock.advance(1000)
+  agents.length = 0
+  await clock.advance(1000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'abrir-a1' })).toBeUndefined()
+
+  await ui.press({ key: 'filtro-historico' })
+  expect(await ui.find({ key: 'abrir-a1' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Concluído · agora há pouco · Opus 5\.5/ })).toBeDefined()
+
+  await ui.press({ key: 'abrir-a1' })
+  expect(await ui.find({ type: 'Text', text: /^Mapeie as rotas da API\.$/ })).toBeDefined()
+  await ui.unmount()
+
+  // O histórico também fica guardado para depois desta sessão.
+  expect(stored['historico:sessao-1']).toMatchObject({
+    records: [{ id: 'a1', status: 'completed' }],
+  })
+})
+
+test('o histórico de uma sessão volta do armazenamento quando ela recomeça', async ($, on) => {
+  world(on, {
+    stored: {
+      'historico:sessao-1': {
+        records: [
+          {
+            id: 'antigo',
+            title: 'Auditar permissões',
+            type: 'Explore',
+            status: 'completed',
+            endedAt: START - 3_600_000,
+            seat: { runId: 'wf_9', index: 1 },
+          },
+          { sem: 'forma' },
+        ],
+        runs: { wf_9: { name: 'auditoria', summary: '', at: START - 3_700_000 } },
+      },
+    },
+  })
+  await $.session.start(SESSION)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'filtro-historico' })
+  expect(await ui.find({ key: 'abrir-antigo' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Concluído · há 1 h · Explore$/ })).toBeDefined()
+  // O nome do conselho volta junto com os agentes dele.
+  expect(await ui.find({ type: 'Text', text: /^Conselho · auditoria$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('dois agentes de um conselho que terminam juntos ficam os dois no histórico', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  const clock = world(on, { stored })
+  let spawned = 0
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: `w${(spawned += 1)}` }))
+  await $.session.start(SESSION)
+  await $.agent.spawn(seat(1, 'revisar:erros'))
+  await $.agent.spawn(seat(2, 'revisar:desempenho'))
+  await $.turn.start({ text: 'Tarefa 1', turnId: 'turno-w1', agentId: 'w1' })
+  await $.turn.start({ text: 'Tarefa 2', turnId: 'turno-w2', agentId: 'w2' })
+
+  await Promise.all([
+    $.turn.complete(endOf('w1', 'Sem erros.')),
+    $.turn.complete(endOf('w2', 'Sem lentidão.')),
+  ])
+  await clock.advance(1000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'filtro-historico' })
+  expect(await ui.find({ key: 'abrir-w1' })).toBeDefined()
+  expect(await ui.find({ key: 'abrir-w2' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^2 de 2 terminaram$/ })).toBeDefined()
+  await ui.unmount()
+  expect(stored['historico:sessao-1']).toMatchObject({ records: [{ id: 'w2' }, { id: 'w1' }] })
+})
+
+test('o nome de um roteiro que não lançou ninguém não vai para o conselho seguinte', async ($, on) => {
+  const clock = world(on)
+  const scripts = [
+    `export const meta = { name: 'negado', description: 'Nunca rodou' }`,
+    `const agentName = 'x'\nexport const meta = { agentName: 'errado', name: 'auditar-rotas', description: 'Confere as rotas' }`,
+  ]
+  let asked = 0
+  on('turn.step', async function* (_: unknown, e: { turnId: string; index: number }) {
+    const script = scripts[asked] ?? ''
+    asked += 1
+
+    return {
+      turnId: e.turnId,
+      index: e.index,
+      answer: '',
+      toolUses: [{ name: 'Workflow', input: { script } }],
+      stopReason: 'tool_use' as const,
+      usage: null,
+    }
+  })
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'w1' }))
+  await $.session.start(SESSION)
+  await $.turn.start({ text: 'ultracode', turnId: 't1' })
+  for (const index of [0, 1]) {
+    const step = $.turn.step({
+      turnId: 't1',
+      index,
+      model: 'claude-fable-5-2',
+      effort: 'high',
+      messageCount: 1,
+    })
+    for await (const chunk of step) void chunk
+  }
+  await $.agent.spawn(seat(1, 'auditar:publicas'))
+  await $.turn.start({ text: 'Tarefa 1', turnId: 'turno-w1', agentId: 'w1' })
+  await clock.advance(1000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.findAll({ type: 'Text', text: /^Conselho · auditar-rotas$/ })).toHaveLength(2)
+  expect(await ui.find({ type: 'Text', text: /negado|errado/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('depois de um /clear o painel segue lendo e o histórico começa do zero', async ($, on) => {
+  const stored: Record<string, unknown> = {}
+  const agents: AgentInfo[] = []
+  let sessionId = 'sessao-1'
+  const clock = world(on, { agents, stored, sessionId: () => sessionId })
+  on('session.end', (_, e) => ({ sessionId: e.sessionId }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'w1' }))
+  await $.session.start(SESSION)
+  await $.agent.spawn(seat(1, 'revisar:erros'))
+  await $.turn.start({ text: 'Tarefa 1', turnId: 'turno-w1', agentId: 'w1' })
+  await $.turn.complete(endOf('w1', 'Sem erros.'))
+  await clock.advance(1000)
+
+  await $.session.end({
+    reason: 'clear',
+    sessionId: 'sessao-1',
+    resume: { sessionId: 'sessao-1' } as never,
+  })
+  sessionId = 'sessao-2'
+  agents.push(agent())
+  await clock.advance(2000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  // A leitura periódica continuou: o agente da conversa nova aparece.
+  expect(await ui.find({ key: 'abrir-a1' })).toBeDefined()
+  await ui.press({ key: 'filtro-historico' })
+  expect(await ui.find({ key: 'abrir-w1' })).toBeUndefined()
+  await ui.unmount()
+  expect(stored['historico:sessao-1']).toMatchObject({ records: [{ id: 'w1' }] })
+  expect(stored['historico:sessao-2']).toBeUndefined()
+})
+
+test('um agente que o painel nunca viu trabalhando não ganha duração', async ($, on) => {
+  const clock = world(on, {
+    agents: [agent({ status: 'completed', taskStatus: 'completed' })],
+  })
+  await $.session.start(SESSION)
+  await clock.advance(3000)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ key: 'abrir-a1' })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^\d+min \d\ds$|^\d+s$/ })).toBeUndefined()
   await ui.unmount()
 })
 
