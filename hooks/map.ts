@@ -16,7 +16,7 @@ export const ACCENT = '#BC5862'
 export const LEVEL_HEX = { success: '#4F9D7A', warning: '#D49A3A', error: '#D2555F' }
 export const QUIET = '#8A8580'
 // A cor dos conselhos: o trilho e o cabeçalho de quem trabalha junto.
-export const COUNCIL = '#7C6BD6'
+const COUNCIL = '#7C6BD6'
 const STYLE = '<style>@media (prefers-reduced-motion:reduce){.m{display:none}}</style>'
 
 const HEIGHT = 44
@@ -36,7 +36,7 @@ const FRESH_MS = 6000
 // animação não recomeça a cada leitura.
 const RING_STEPS = 20
 /** Quantos agentes cabem no mapa; os demais ficam só na lista. */
-export const MAP_LIMIT = 12
+const MAP_LIMIT = 12
 
 // Um trecho de trilho: a cor diz de quem é, a força diz se há alguém trabalhando.
 type Flow = { color: string; opacity: number }

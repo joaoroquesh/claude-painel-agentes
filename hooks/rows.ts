@@ -312,7 +312,7 @@ const agentRow = (
   }
 }
 
-export const councilId = (runId: string) => `conselho:${runId}`
+const councilId = (runId: string) => `conselho:${runId}`
 
 // Um laço que os eventos mostram e a lista de agentes não: um agente de
 // workflow ou uma tarefa interna do app. Só há o que os eventos contam dele.

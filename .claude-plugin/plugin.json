@@ -1,6 +1,6 @@
 {
   "name": "agentes",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Painel lateral com os agentes da sessão: mapa de quem lançou quem, conselhos de workflow, histórico, contexto, tokens gastos e tempo",
   "author": {
     "name": "João Roque"
