@@ -1,0 +1,6 @@
+{
+  "name": "mods-joao",
+  "description": "Mods do Claude Code de uso pessoal do João Roque",
+  "owner": { "name": "João Roque" },
+  "plugins": [{ "name": "agentes", "source": "./" }]
+}

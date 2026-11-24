@@ -1,0 +1,7 @@
+{
+  "name": "agentes",
+  "version": "0.1.0",
+  "description": "Painel lateral com os agentes da sessão: o que cada um faz, modelo, esforço, contexto e tempo",
+  "author": { "name": "João Roque" },
+  "types": "./types/index.d.ts"
+}
