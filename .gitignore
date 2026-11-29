@@ -1,0 +1,4 @@
+# Tipos da API que o Claude Code escreve; mudam a cada versão do app.
+.claude-plugin/types/
+.impeccable/
+.DS_Store
